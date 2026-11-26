@@ -56,80 +56,30 @@ Lọc Console theo `BrainQuickStart` để thấy `#1 move => 3` và `#2 stop =>
 
 ## Ví dụ tích hợp vào Traffic Jam Simulation
 
-`VehicleAgent` và `AIFVehicleAgent` hiện tự gọi các hàm ra quyết định. Các đoạn dưới đây là code mẫu để tích hợp thủ công. Luồng ít thay đổi nhất là `TrafficLaneManager.FixedUpdate` gọi `VehicleAgent.StepSimulation`, nơi agent cập nhật thông tin xe trước rồi chọn giữa IDM và `TrafficInferenceEngine.PredictAcceleration`.
+Trong project hiện tại, `AIFVehicleAgent` gọi `TrafficBrainWrapper.Decide` để đưa quyết định qua framework. `VehicleAgent` tiếp tục dùng cơ chế điều khiển hiện có. Mã tích hợp nằm trong [`TrafficBrainWrapper.cs`](../TrafficBrainWrapper.cs) và [`AIFVehicleAgent.cs`](../AIFVehicleAgent.cs).
 
-**1. Thêm namespace ở đầu `VehicleAgent.cs`.**
+### Quyết định của `AIFVehicleAgent`
 
-```csharp
-using BrainFrameWork;
-```
-
-**2. Đặt field và hàm sau bên trong lớp `VehicleAgent`. Gọi `ConfigureAccelerationBrain();` ở cuối `Awake()` hiện có.** Mỗi xe có scope riêng. Delegate đọc `_inferenceEngine` khi step chạy, sau khi `TrafficLaneManager` đã cấp engine qua `Initialize`.
+Sau khi tính khoảng cách hiệu dụng và tốc độ tương đối, agent gọi wrapper với trạng thái giao thông hiện tại:
 
 ```csharp
-private BrainScope<(float Speed, float Gap, float RelativeSpeed), float> accelerationScope;
-
-private void ConfigureAccelerationBrain()
-{
-    const string idm = "idm";
-    const string sentis = "sentis";
-
-    var runtime = new BrainRuntime();
-    accelerationScope = runtime.CreateScope<(float Speed, float Gap, float RelativeSpeed), float>(
-        "vehicle-acceleration");
-
-    accelerationScope.RegisterBrain(idm, _ => CalculateIDMAcceleration());
-    accelerationScope.RegisterBrain(sentis, input =>
-        _inferenceEngine.PredictAcceleration(input.Speed, input.Gap, input.RelativeSpeed));
-
-    accelerationScope.RegisterSelector((input, ids) =>
-        controlMode == ControlMode.SentisInference &&
-        _inferenceEngine != null && _inferenceEngine.IsModelReady
-            ? sentis
-            : idm);
-}
+var (aiSelectedMode, predictedAccel, predictedSteer) = TrafficBrainWrapper.Decide(
+    this, currentSpeed, effectiveGap, relSpeed, effectiveTargetSpeed,
+    normalizedRoadOffset, distToCarLeft, distToCarRight,
+    isFrontCarBraking, hasPedestrianObstacle);
 ```
 
-**3. Thay đoạn khởi tạo `acceleration` và khối `if/else` chọn IDM hoặc Sentis trong `StepSimulation`.** Đặt code ngay sau `UpdateLeaderPerception(...)`, trước đoạn điều chỉnh gia tốc theo `hurryFactor`. Phần còn lại của hàm dùng tiếp biến `acceleration` để cập nhật vận tốc, đèn phanh và vị trí.
+`Decide` lấy scope riêng của agent từ `PolicyScopes`, tạo scope nếu đây là lần gọi đầu tiên, rồi đóng gói các tham số vào `PolicyInput` và trả về `scope.Step(input).Result`. `ConditionalWeakTable` gắn scope với agent mà không giữ agent sống chỉ vì nó là khóa trong bảng.
 
-```csharp
-var report = accelerationScope.Step((currentSpeed, distanceToLeader, relativeVelocity));
-float acceleration = report.HasResult ? report.Result : CalculateIDMAcceleration();
-```
+`CreatePolicyScope` tạo scope có ID `vehicle-{entityId}` và đăng ký brain `existing-policy`. Brain này chuyển các trường của `PolicyInput` cho `agent.PredictAIPolicy(...)`. Scope có một brain nên tự chọn brain đó. `PredictAIPolicy` tiếp tục xử lý suy luận và fallback hiện có. Sau lời gọi, agent áp dụng các điều kiện an toàn như `EmergencyShield` và `SafeYielding`.
 
-Kiểm tra `report.BrainId` bằng breakpoint hoặc log tại một tick. Chế độ `IntelligentDriverModel` cho `idm`. Chế độ `SentisInference` cho `sentis` khi model đã sẵn sàng, và cho `idm` khi thiếu engine hoặc model chưa sẵn sàng.
+### Theo dõi trạng thái xe
 
-### Scene dùng `AIFVehicleAgent`
+Khi component `TrafficBrainWrapper` được gắn và hoạt động trong scene, `Awake` tạo scope `traffic-monitor`. `LateUpdate` lấy mẫu chế độ lái và tốc độ của `target` theo `sampleInterval`, mặc định một giây. Nếu chưa gán `target`, component tìm một `AIFVehicleAgent` trong scene.
 
-Thêm `using BrainFrameWork;` ở đầu `AIFVehicleAgent.cs`. Đặt field và hàm sau trong lớp, rồi gọi `ConfigurePolicyBrain();` ở cuối `Start()` hiện có. `PredictAIPolicy` vẫn dùng fallback sẵn có khi worker chưa được tạo.
+Selector chọn `caution` cho `ActiveEvasion`, `SafeYielding` và `EmergencyShield`, còn các chế độ khác chọn `normal`. Hai brain hiện định dạng cùng một chuỗi trạng thái. Báo cáo gần nhất được lưu trong `LastReport`, với nhãn ở `BrainId` và chuỗi ở `Result`.
 
-```csharp
-private BrainScope<
-    (float Speed, float Gap, float RelativeSpeed, float TargetSpeed, float RoadOffset,
-     float LeftDistance, float RightDistance, bool LeaderBraking, bool PedestrianAhead),
-    (DrivingMode mode, float accel, float steer)> policyScope;
-
-private void ConfigurePolicyBrain()
-{
-    policyScope = new BrainScope<
-        (float Speed, float Gap, float RelativeSpeed, float TargetSpeed, float RoadOffset,
-         float LeftDistance, float RightDistance, bool LeaderBraking, bool PedestrianAhead),
-        (DrivingMode mode, float accel, float steer)>("aif-vehicle-policy");
-
-    policyScope.RegisterBrain("traffic-policy", input => PredictAIPolicy(
-        input.Speed, input.Gap, input.RelativeSpeed, input.TargetSpeed, input.RoadOffset,
-        input.LeftDistance, input.RightDistance, input.LeaderBraking, input.PedestrianAhead));
-}
-```
-
-Trong `FixedUpdate`, sau khi tính `effectiveGap` và `relSpeed`, thay lời gọi `PredictAIPolicy(...)` đang gán ba biến đầu ra bằng đoạn sau. Scope có đúng một brain và tự chọn brain đó mỗi tick. `currentDrivingMode` và các kiểm tra `EmergencyShield`, `SafeYielding` tiếp tục dùng kết quả ở phần code bên dưới.
-
-```csharp
-var report = policyScope.Step((
-    currentSpeed, effectiveGap, relSpeed, effectiveTargetSpeed, normalizedRoadOffset,
-    distToCarLeft, distToCarRight, isFrontCarBraking, hasPedestrianObstacle));
-var (aiSelectedMode, predictedAccel, predictedSteer) = report.Result;
-```
+Scope theo dõi đọc trạng thái agent và hoạt động độc lập với scope quyết định. `Decide` là hàm static nên vẫn chạy khi không có component wrapper hoạt động trong scene. Trước lần lấy mẫu thành công đầu tiên, `LastReport` có thể là `null`.
 
 ## Tra cứu API
 
