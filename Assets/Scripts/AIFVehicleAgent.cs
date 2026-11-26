@@ -688,7 +688,8 @@ public class AIFVehicleAgent : MonoBehaviour
             relSpeed = leaderSpeed - currentSpeed;
         }
 
-        var (aiSelectedMode, predictedAccel, predictedSteer) = PredictAIPolicy(
+        var (aiSelectedMode, predictedAccel, predictedSteer) = TrafficBrainWrapper.Decide(
+            this,
             currentSpeed,
             effectiveGap,
             relSpeed,
